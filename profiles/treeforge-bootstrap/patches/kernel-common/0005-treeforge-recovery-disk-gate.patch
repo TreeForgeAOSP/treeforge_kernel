@@ -1,0 +1,159 @@
+diff --git a/block/blk.h b/block/blk.h
+--- a/block/blk.h
++++ b/block/blk.h
+@@ -7,6 +7,13 @@
+ #include <xen/xen.h>
+ #include "blk-crypto-internal.h"
+ 
++#define TF_GATE_PROBE	_IO(0x12, 0xf0)
++#define TF_GATE_TAKE	_IO(0x12, 0xf1)
++#define TF_GATE_CHECK	_IO(0x12, 0xf2)
++#define TF_GATE_V1	0x54464701
++int tf_recovery_gate(struct file *file, unsigned int cmd);
++void tf_recovery_gate_close(struct file *file);
++
+ struct elevator_type;
+ 
+ /* Max future timer expiry for timeouts */
+diff --git a/block/bdev.c b/block/bdev.c
+--- a/block/bdev.c
++++ b/block/bdev.c
+@@ -31,6 +31,102 @@
+ #include "../fs/internal.h"
+ #include "blk.h"
+ 
++#include <linux/security.h>
++#include <linux/sched/signal.h>
++
++/*
++ * TreeForge Recovery v1: native, read-only whole-disk file description.
++ * Serialise admission against *all* block opens, including partition and
++ * device-mapper backing opens. The first opener of each partition holds
++ * a whole-device reference. Never grandfather other existing openers.
++ * This is not a fence against SCSI pass-through or in-kernel raw bios.
++ */
++static DEFINE_SPINLOCK(tf_gate_lock);
++static struct gendisk *tf_disk;
++static struct file *tf_file;
++static struct pid *tf_owner;
++
++static bool tf_open_blocked(struct gendisk *disk)
++{
++	bool blocked;
++
++	lockdep_assert_held(&disk->open_mutex);
++	spin_lock(&tf_gate_lock);
++	blocked = tf_disk == disk && tf_owner != task_pid(current);
++	spin_unlock(&tf_gate_lock);
++	return blocked;
++}
++
++static bool tf_recovery_caller(void)
++{
++	static const char expected[] = "u:r:recovery:s0";
++	char *context = NULL;
++	u32 sid, len;
++	bool match;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return false;
++	security_current_getsecid_subj(&sid);
++	if (security_secid_to_secctx(sid, &context, &len))
++		return false;
++	match = context && (len == sizeof(expected) ||
++			    len == sizeof(expected) - 1) &&
++		!memcmp(context, expected, len);
++	security_release_secctx(context, len);
++	return match;
++}
++
++int tf_recovery_gate(struct file *file, unsigned int cmd)
++{
++	struct block_device *bdev = file->private_data;
++	struct gendisk *disk = bdev->bd_disk;
++	int ret = -EBUSY;
++
++	if (bdev_is_partition(bdev) || strcmp(disk->disk_name, "sda") ||
++	    !(file->f_mode & FMODE_READ) || (file->f_mode & FMODE_WRITE))
++		return -EINVAL;
++	if (cmd == TF_GATE_PROBE)
++		return tf_recovery_caller() ? TF_GATE_V1 : -EPERM;
++	if (cmd == TF_GATE_CHECK) {
++		spin_lock(&tf_gate_lock);
++		if (tf_file == file && tf_owner == task_pid(current) &&
++		    tf_disk == disk && disk_live(disk))
++			ret = TF_GATE_V1;
++		spin_unlock(&tf_gate_lock);
++		return ret;
++	}
++	if (cmd != TF_GATE_TAKE || !tf_recovery_caller())
++		return -EPERM;
++	mutex_lock(&disk->open_mutex);
++	spin_lock(&tf_gate_lock);
++	if (!tf_disk && disk_live(disk) && atomic_read(&bdev->bd_openers) == 1) {
++		tf_owner = get_pid(task_pid(current));
++		tf_file = file;
++		tf_disk = disk;
++		ret = TF_GATE_V1;
++	}
++	spin_unlock(&tf_gate_lock);
++	mutex_unlock(&disk->open_mutex);
++	return ret;
++}
++
++/* Last fput, including exit and any inherited copies. The file pins the
++ * disk until blkdev_put(). A PID number cannot be recycled into ownership. */
++void tf_recovery_gate_close(struct file *file)
++{
++	struct pid *owner = NULL;
++
++	spin_lock(&tf_gate_lock);
++	if (tf_file == file) {
++		owner = tf_owner;
++		tf_owner = NULL;
++		tf_file = NULL;
++		tf_disk = NULL;
++	}
++	spin_unlock(&tf_gate_lock);
++	put_pid(owner);
++}
++
+ struct bdev_inode {
+ 	struct block_device bdev;
+ 	struct inode vfs_inode;
+@@ -821,6 +917,10 @@
+ 	ret = -ENXIO;
+ 	if (!disk_live(disk))
+ 		goto abort_claiming;
++	if (tf_open_blocked(disk)) {
++		ret = -EBUSY;
++		goto abort_claiming;
++	}
+ 	if (!try_module_get(disk->fops->owner))
+ 		goto abort_claiming;
+ 	if (bdev_is_partition(bdev))
+diff --git a/block/fops.c b/block/fops.c
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -511,6 +511,7 @@
+ {
+ 	struct block_device *bdev = filp->private_data;
+ 
++	tf_recovery_gate_close(filp);
+ 	blkdev_put(bdev, filp->f_mode);
+ 	return 0;
+ }
+diff --git a/block/ioctl.c b/block/ioctl.c
+--- a/block/ioctl.c
++++ b/block/ioctl.c
+@@ -577,6 +577,10 @@
+ 		mode &= ~FMODE_NDELAY;
+ 
+ 	switch (cmd) {
++	case TF_GATE_PROBE:
++	case TF_GATE_TAKE:
++	case TF_GATE_CHECK:
++		return arg ? -EINVAL : tf_recovery_gate(file, cmd);
+ 	/* These need separate implementations for the data structure */
+ 	case HDIO_GETGEO:
+ 		return blkdev_getgeo(bdev, argp);

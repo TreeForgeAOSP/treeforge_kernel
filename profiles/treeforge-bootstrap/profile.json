@@ -113,6 +113,12 @@
       "patch": "profiles/treeforge-bootstrap/patches/trusty/0001-treeforge-storage-proxy-guard.patch",
       "repository": "private/google-modules/trusty",
       "sha256": "f747a9cdc434f7aa11ec070467362ce15b5bb73d3727dd0b877573780978014f"
+    },
+    {
+      "base_revision": "3c76c2d71bb32039037c6f5dc38b172fe4142bdb",
+      "patch": "profiles/treeforge-bootstrap/patches/kernel-common/0005-treeforge-recovery-disk-gate.patch",
+      "repository": "aosp",
+      "sha256": "4478bc6aa62193c0a12e29c28d9a882ba73e5e12aad941fc8cb18d20e0c4a732"
     }
   ],
   "schema": 1,
