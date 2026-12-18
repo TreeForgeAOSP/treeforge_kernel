@@ -308,12 +308,19 @@ def main() -> int:
         need(package / name)
 
     build_json = generation / "metadata" / "build.json"
-    build = json.loads(build_json.read_text()) if build_json.is_file() else {}
+    build = json.loads(need(build_json).read_text(encoding="utf-8"))
     profile = build.get("build_profile")
-    if profile not in (None, "treeforge-bootstrap"):
+    if profile != "treeforge-bootstrap":
         raise ReleaseError(
             "release packaging requires treeforge-bootstrap; "
             f"generation profile is {profile!r}"
+        )
+    components = build.get("treeforge_components")
+    built_version = components.get("release") if isinstance(components, dict) else None
+    if built_version != version:
+        raise ReleaseError(
+            f"generation kernel release {built_version!r} does not match VERSION {version!r}; "
+            "run a full TreeForge kernel build before packaging"
         )
 
     baseline_path = (

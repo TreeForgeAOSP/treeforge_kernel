@@ -1691,9 +1691,17 @@ def load_build_profile(
     data["_source_lock_path"] = source_lock
 
     if profile == "treeforge-bootstrap":
-        treeforge_kernel_components(
-            data
-        )
+        # Resolve once: generated sysfs metadata and build.json must describe
+        # the same build, even if VERSION changes during compilation.
+        components = data.get("treeforge_components")
+        if not isinstance(components, dict) or "release" in components:
+            raise KernelCtlError(
+                "treeforge_components must be a map without release; use VERSION"
+            )
+        version_file = ROOT / "VERSION"
+        need_file(version_file)
+        components["release"] = version_file.read_text(encoding="utf-8").strip()
+        treeforge_kernel_components(data)
 
     if pkvm_protected:
         # The pinned GKI config already requests protected mode. Keep the
